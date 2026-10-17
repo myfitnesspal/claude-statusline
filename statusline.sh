@@ -583,7 +583,9 @@ fi
 # Session signals: self-reported slips and punctuation-glue corrections, read
 # from the per-session counts file the claude-config hooks write
 # (hooks/session_signals.py, written by punctuation-glue.py on Stop and
-# session-freshness.py on UserPromptSubmit). Slips render as !N in red;
+# session-freshness.py on UserPromptSubmit). Slips render as !N in red, and
+# deviations a rule-enforcing hook refused add a +M suffix (!1+2, or !0+2
+# with no marked slip), because both count toward a fresh-session close;
 # corrections as ~N, yellow for one and orange from two, which is the
 # freshness hook's drift threshold. Each hides at zero, and with no counts
 # file nothing renders. Parsed with bash regex rather than a jq fork: the
@@ -596,10 +598,14 @@ sig_file="${SESSION_COUNTS_DIR:-/tmp}/claude-session-counts-${session_id}.json"
 # error to stderr on every render, and the redirect cannot reach that read.
 if [ -r "$sig_file" ]; then
 	sig_json=$(<"$sig_file")
-	sig_slips=0 sig_corr=0
+	sig_slips=0 sig_corr=0 sig_caught=0
 	[[ $sig_json =~ \"slips\":[[:space:]]*([0-9]+) ]] && sig_slips=${BASH_REMATCH[1]}
+	[[ $sig_json =~ \"caught\":[[:space:]]*([0-9]+) ]] && sig_caught=${BASH_REMATCH[1]}
 	[[ $sig_json =~ \"corrections\":[[:space:]]*([0-9]+) ]] && sig_corr=${BASH_REMATCH[1]}
-	[ "$sig_slips" -gt 0 ] && sig_status="${RED}!${sig_slips}"
+	if [ "$sig_slips" -gt 0 ] || [ "$sig_caught" -gt 0 ]; then
+		sig_status="${RED}!${sig_slips}"
+		[ "$sig_caught" -gt 0 ] && sig_status+="+${sig_caught}"
+	fi
 	if [ "$sig_corr" -gt 0 ]; then
 		sig_color=$YELLOW
 		[ "$sig_corr" -ge 2 ] && sig_color=$ORANGE

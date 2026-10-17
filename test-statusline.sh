@@ -765,6 +765,25 @@ assert_contains "slips then corrections after the bar, space separated" "$out" "
 raw=$(SESSION_COUNTS_DIR="$SIG_DIR" run_raw 100 500 10000 200 200000)
 assert_contains "two corrections are orange" "$raw" $'\033[38;5;208m~2'
 
+# Hook-caught deviations (refusals from rule-enforcing hooks) add +M to the
+# slip sigil, and render as !0+M when no slip was marked.
+reset_state
+printf '{"slips": 1, "caught": 2, "corrections": 0}' > "$SIG_FILE"
+out=$(SESSION_COUNTS_DIR="$SIG_DIR" run 100 500 10000 200 200000)
+assert_contains "one slip and two caught render !1+2" "$out" "░ !1+2 |"
+
+reset_state
+printf '{"slips": 0, "caught": 3}' > "$SIG_FILE"
+out=$(SESSION_COUNTS_DIR="$SIG_DIR" run 100 500 10000 200 200000)
+assert_contains "caught deviations alone render !0+3" "$out" "░ !0+3 |"
+raw=$(SESSION_COUNTS_DIR="$SIG_DIR" run_raw 100 500 10000 200 200000)
+assert_contains "the caught suffix shares the slip sigil's red" "$raw" $'\033[31m!0+3'
+
+reset_state
+printf '{"slips": 2, "caught": 0}' > "$SIG_FILE"
+out=$(SESSION_COUNTS_DIR="$SIG_DIR" run 100 500 10000 200 200000)
+assert_contains "zero caught renders no suffix" "$out" "░ !2 |"
+
 # An unreadable counts file renders nothing and prints nothing: the segment
 # tests readability rather than existence, so the read never runs.
 reset_state
