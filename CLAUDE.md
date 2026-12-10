@@ -36,7 +36,9 @@ as `cachedUsageUtilization` (`utilization.limits[]`, `kind == "weekly_scoped"`,
 `percent` 0-100). The statusline makes no network call for this. SPEC.md has the
 account guard, the staleness constant read out of Claude Code's binary
 (`wen`=1h read cutoff), why the age stamp that once rode beside the percentage was
-dropped, and why direct fetching was abandoned.
+dropped, and why direct fetching was abandoned. On a usage-based plan `rate_limits`
+is `null`, and the monthly spend cap comes from the same cache; SPEC.md's Monthly
+Spend Limit section has its window and guards.
 
 To re-derive, inspect the stored block and the binary:
 ```sh

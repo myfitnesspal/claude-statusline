@@ -37,6 +37,7 @@ O4.6 200k | 34k ██░░░░░░ | 2h14m 11% · 3d5h 12% · F 4% | 19m +
 - Color-coded: gray < 50%, yellow 50-79%, red >= 80%
 - Only shown when rate limit data is available (Pro/Max subscribers)
 - The 7-day limit is followed by a **bidirectional pace meter** (see below): it flags both burning too fast (you'll wall before the window/horizon) and too slow (you'll leave weekly budget unused, which is lost at reset). Hidden when on pace by default, so it only appears when it has something to say.
+- **Monthly spend limit** (usage-based plans): time until the month resets and the percentage of the monthly spend cap used, followed by the same pace meter judged over the month. See Monthly Spend Limit.
 - **Per-model weekly buckets** are one field each, carrying the model's initial and its weekly percentage and nothing else. `F 4%` is the `Current week (Fable)` row from `/usage`. They sit after the last plan percentage present and before the pace meter, separated from the meter by a dot like every other field boundary in the section, so the meter keeps its right edge. The dot appears only when the meter actually renders: the meter hides whenever the burn is on pace, and a separator keyed to the bucket alone would trail with nothing after it. With a 7-day field that reads as `3d5h 12% · F 4%`; on a payload carrying only `five_hour` the bucket follows the 5-hour percentage instead, which the render deliberately allows because the buckets come from a different source than the payload. They are read from Claude Code's own cached usage response in `~/.claude.json` (see Per-Model Weekly Usage), and the field is absent when the account has no such bucket or the cached reading is over an hour old.
 
 ### Section 4: Cost and timing
@@ -326,6 +327,38 @@ to handle, no network call in or near the render path, no 429 to back off from, 
 no competition for the account's allowance. Claude Code does the fetching, and this
 statusline reads what it stored.
 
+## Monthly Spend Limit
+
+A plan billed by usage has no 5-hour or 7-day window. On such a plan the payload's
+`rate_limits` is `null` (captured from Claude Code 2.1.341), so section 3 had nothing
+to render. The plan's limit is a monthly spend cap. Claude Code caches it in the same
+`cachedUsageUtilization` block as the per-model buckets:
+
+```json
+{ "utilization": { "five_hour": null, "seven_day": null, "limits": [],
+    "spend": { "percent": 53, "enabled": true,
+      "used": { "amount_minor": 318625, "currency": "USD", "exponent": 2 },
+      "limit": { "amount_minor": 600000, "currency": "USD", "exponent": 2 } } } }
+```
+
+The field reads `spend.percent`, floored, and renders it through `fmt_limit` with the
+same colors as the other limits. It takes every guard the per-model buckets take: the
+account check, the one-hour staleness cutoff, and the non-numeric sentinel that hides
+the field rather than rendering 0%. A cap with `enabled` other than `true` is no limit,
+and the field hides.
+
+The cached block carries no reset time. Spend caps reset on the 1st of the month
+(TechOps, 2026-11-30: "It's because it's looking at your entire November usage.
+Counter resets tomorrow"), so `month_bounds` derives the window as the current
+calendar month in UTC. The UTC boundary is an assumption, worth at most a few hours
+of a month. `days_from_civil` does the date arithmetic in pure shell, so it runs the
+same under BSD and GNU `date`. `STATUSLINE_MONTH_BOUNDS` overrides the window.
+
+The pace meter is the 7d meter with the month as its window: `fmt_pace` takes the
+window length as an argument. The extrapolation floor scales with it (the first 5%,
+about a day and a half of a month), and `STATUSLINE_PACE_WORK` applies the same way.
+The field follows any 5-hour, 7-day, or per-model field after a dot.
+
 ## Auto-Compact Threshold Derivation
 
 Reverse-engineered from Claude Code binary (see CLAUDE.md for re-derivation instructions):
@@ -343,7 +376,7 @@ Approximated as `ctx_max - 33000`. Override with `STATUSLINE_COMPACT_OVERHEAD` e
 | `STATUSLINE_COMPACT_OVERHEAD` | 33000 | Tokens subtracted from the window to approximate the auto-compact threshold. |
 | `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` | unset | Claude Code's own variable (deliberately **not** namespaced): if set (e.g. 75), treats the auto-compact threshold as that percent of the window; wins over `STATUSLINE_COMPACT_OVERHEAD`. Keying off the official var means the bar reflects the same auto-compact override Claude Code is actually using. |
 | `STATUSLINE_CTX_BAR_WIDTH` | 8 | Cells in the context usage bar. |
-| `STATUSLINE_PACE_BAR_WIDTH` | 8 | Cells in the 7d pace meter. |
+| `STATUSLINE_PACE_BAR_WIDTH` | 8 | Cells in the pace meters (7d and monthly). |
 | `STATUSLINE_PACE_TOL` | 10 | On-pace dead-band as a percent of urgency (0-100): urgency below it reads as an empty (neutral) meter. |
 | `STATUSLINE_PACE_GAMMA` | 1.5 | Response curve above the dead-band. `1` linear; `1.5` (default) / `2` / `3` keep the low end flatter, ramping up only as correcting gets urgent. |
 | `STATUSLINE_PACE_SHOW_ON_PACE` | false | When on-pace, the meter is hidden by default so it only appears when it has something to say. Set `true` to always render the empty neutral bar. |
@@ -351,7 +384,8 @@ Approximated as `ctx_max - 33000`. Override with `STATUSLINE_COMPACT_OVERHEAD` e
 | `STATUSLINE_PACE_WORK` | unset | Your weekly work schedule (`"<days> <start>-<end>"` local 24h, e.g. `"Mon-Fri 09-18"`; days a range like `Mon-Fri` or a comma list like `Mon,Wed,Fri`; hours `HH` or `HH:MM`). The 7d pace meter judges pace against your work schedule instead of the reset (see below). Unset = judge to the reset. |
 | `STATUSLINE_PACE_HORIZON_TS` | unset | Absolute-epoch override of the computed horizon (advanced / tests). Takes precedence over `STATUSLINE_PACE_WORK`. |
 | `STATUSLINE_JSON_PATH` | `~/.claude.json` | Credential file the auth/plan letter reads (tests point it at fixtures). |
-| `STATUSLINE_MODEL_USAGE_MAX_AGE` | 3600 | Seconds of age on Claude Code's cached usage reading past which the per-model field is hidden. Default matches Claude Code's own read cutoff (`wen`). |
+| `STATUSLINE_MODEL_USAGE_MAX_AGE` | 3600 | Seconds of age on Claude Code's cached usage reading past which the per-model field and the monthly field are hidden. Default matches Claude Code's own read cutoff (`wen`). |
+| `STATUSLINE_MONTH_BOUNDS` | unset | `"<start> <end>"` epochs overriding the monthly window (tests). Unset = the current calendar month in UTC. |
 | `SESSION_COUNTS_DIR` | `/tmp` | Directory of the per-session counts file the session-signals segment reads. Shared with the claude-config hooks that write it, so tests isolate both sides with one variable. |
 
 ### 7d pace meter (bidirectional gas-pedal)

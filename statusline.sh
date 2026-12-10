@@ -61,12 +61,12 @@ COLD='\033[38;5;33m'   # under-pace (cool blue, legible on light and dark)
 NORMAL='\033[38;5;245m'
 RESET='\033[0m'
 
-# Bar widths, in cells. Two bars use them: the context usage bar and the 7d
-# pace meter. Independent knobs (env-overridable) so either can be tuned
+# Bar widths, in cells. Two kinds of bar use them: the context usage bar and the
+# pace meters (7d and monthly). Independent knobs (env-overridable) so either can be tuned
 # alone; set them equal for a matched look.
 STATUSLINE_CTX_BAR_WIDTH="${STATUSLINE_CTX_BAR_WIDTH:-8}"
 STATUSLINE_PACE_BAR_WIDTH="${STATUSLINE_PACE_BAR_WIDTH:-8}"
-# 7d pace meter tuning. STATUSLINE_PACE_TOL is the on-pace dead-band as a percent of urgency
+# Pace meter tuning. STATUSLINE_PACE_TOL is the on-pace dead-band as a percent of urgency
 # (0-100): urgency below it reads empty/on-pace. STATUSLINE_PACE_GAMMA shapes the response above
 # the band — 1 = linear, 1.5 (default) / 2 / 3 keep the low end flatter,
 # ramping up only as correcting gets urgent.
@@ -253,8 +253,9 @@ fmt_limit() {
 
 # ~/.claude.json is read ONCE per render, because two fields live in it and the
 # file is ~200KB of JSON: the OAuth account's organization type (the auth letter)
-# and Claude Code's cached usage response (the per-model weekly buckets). One jq
-# pass emits both, tagged by line, rather than parsing the file twice.
+# and Claude Code's cached usage response (the per-model weekly buckets and the
+# monthly spend percentage). One jq pass emits them, tagged by line, rather than
+# parsing the file twice.
 #
 # STATUSLINE_JSON_PATH overrides the location (tests point it at fixtures).
 #
@@ -277,19 +278,23 @@ fmt_limit() {
 # would print "F 0%", inventing the most reassuring possible value for a number
 # you throttle against.
 claude_json="${STATUSLINE_JSON_PATH:-$HOME/.claude.json}"
-cj_org="" cj_fetched=0 cj_buckets=""
+cj_org="" cj_fetched=0 cj_buckets="" cj_spend=""
 if [ -f "$claude_json" ]; then
 	while IFS= read -r _line; do
 		case "$_line" in
 			org:*)     cj_org=${_line#org:} ;;
 			fetched:*) cj_fetched=${_line#fetched:} ;;
 			bucket:*)  cj_buckets="${cj_buckets}${_line#bucket:}"$'\n' ;;
+			spend:*)   cj_spend=${_line#spend:} ;;
 		esac
 	done < <(jq -r '
 		(.cachedUsageUtilization // {}) as $u |
 		(($u.accountUuid // "") == (.oauthAccount.accountUuid // "\u0000")) as $mine |
 		(if .oauthAccount then "org:" + (.oauthAccount.organizationType // "unknown") else "org:" end),
 		("fetched:" + (if $mine then (($u.fetchedAtMs // 0) / 1000 | floor) else 0 end | tostring)),
+		(if $mine and ($u.utilization.spend.enabled == true) then
+			"spend:" + ($u.utilization.spend.percent | if type == "number" then floor | tostring else "x" end)
+		 else empty end),
 		(if $mine then
 			$u.utilization.limits[]?
 			| select(.kind == "weekly_scoped")
@@ -409,7 +414,8 @@ pace_horizon() {
 	return 1
 }
 
-# 7d pace meter, appended to the 7d limit — a bidirectional gas-pedal gauge around
+# Pace meter, appended to the 7d limit and to the monthly spend limit. $3 is the
+# window length in seconds (default 7 days). A bidirectional gas-pedal gauge around
 # the cruise rate that would land you at exactly 100% used at the horizon. It shows
 # how far your foot is from cruise, WEIGHTED BY HOW LITTLE TIME IS LEFT to move it:
 #   wall = seconds until you'd hit 100% at your current average rate
@@ -435,12 +441,12 @@ pace_horizon() {
 fmt_pace() {
 	local pct=$1
 	local reset_ts=$2
+	local window=${3:-604800}
 	[ -z "$pct" ] && return
 	[ -z "$reset_ts" ] && return
 	[ "$pct" -le 0 ] && return
-	local now window remaining_reset elapsed horizon h remaining wall hot u tolp e cells w color
+	local now remaining_reset elapsed horizon h remaining wall hot u tolp e cells w color
 	now=$(date +%s)
-	window=604800
 	remaining_reset=$((reset_ts - now))
 	[ "$remaining_reset" -le 0 ] && return
 	[ "$remaining_reset" -gt "$window" ] && remaining_reset=$window
@@ -517,18 +523,23 @@ fmt_pace() {
 # every time it appeared, and it spent a cell saying so. The cutoff is what keeps a
 # genuinely stale number off the line, and it does that whether or not an age is
 # printed beside it.
+cached_usage_is_fresh() {
+	case "$cj_fetched" in ''|*[!0-9]*) return 1 ;; esac
+	[ "$cj_fetched" -le 0 ] && return 1
+	local age=$((now - cj_fetched))
+	# A stamp in the future is not trustworthy. Without this, clock skew makes the
+	# cutoff comparison below false and buys the reads-as-current outcome that
+	# cutoff exists to prevent.
+	[ "$age" -lt 0 ] && return 1
+	[ "$age" -le "$STATUSLINE_MODEL_USAGE_MAX_AGE" ]
+}
+
 fmt_model_usage() {
 	# An early-out, not the guard: with no buckets the loop below reads one empty line
 	# and skips it on the empty-name check, so removing this line changes nothing.
 	[ -n "$cj_buckets" ] || return
-	case "$cj_fetched" in ''|*[!0-9]*) return ;; esac
-	[ "$cj_fetched" -le 0 ] && return
-	local age=$((now - cj_fetched)) initial pct color
-	# A stamp in the future is not trustworthy. Without this, clock skew makes the
-	# cutoff comparison below false and buys the reads-as-current outcome that
-	# cutoff exists to prevent.
-	[ "$age" -lt 0 ] && return
-	[ "$age" -gt "$STATUSLINE_MODEL_USAGE_MAX_AGE" ] && return
+	cached_usage_is_fresh || return
+	local initial pct color
 	# The first field is already a single uppercase alphanumeric character, produced
 	# by jq above; the second is a floored integer or the "x" sentinel. Both guards
 	# below are what turn a malformed value into an absent field rather than a
@@ -541,6 +552,46 @@ fmt_model_usage() {
 		[ "$pct" -ge 80 ] && color="$RED"
 		printf ' · %b%s %s%%%b' "$color" "$initial" "$pct" "$NORMAL"
 	done <<< "$cj_buckets"
+}
+
+# Days since 1970-01-01 for a proleptic Gregorian date. Pure arithmetic, so it runs
+# the same under BSD and GNU date. Howard Hinnant's days_from_civil, for years >= 0.
+# Example: days_from_civil 2026 12 1 -> 20788.
+days_from_civil() {
+	local y=$1 m=$2 d=$3 era yoe doy doe
+	[ "$m" -le 2 ] && y=$((y - 1))
+	era=$((y / 400)); yoe=$((y - era * 400))
+	if [ "$m" -gt 2 ]; then doy=$(( (153 * (m - 3) + 2) / 5 + d - 1 ))
+	else doy=$(( (153 * (m + 9) + 2) / 5 + d - 1 )); fi
+	doe=$((yoe * 365 + yoe / 4 - yoe / 100 + doy))
+	echo $((era * 146097 + doe - 719468))
+}
+
+# The spend cap's window as "<start> <end>" epochs: the current calendar month in
+# UTC. Caps reset on the 1st; the cached usage block carries no reset time, so the
+# window is derived from the calendar. STATUSLINE_MONTH_BOUNDS overrides it (tests).
+month_bounds() {
+	if [ -n "${STATUSLINE_MONTH_BOUNDS:-}" ]; then
+		printf '%s' "$STATUSLINE_MONTH_BOUNDS"
+		return
+	fi
+	local ym y m ny nm
+	ym=$(date -u +'%Y %m'); y=${ym% *}; m=$((10#${ym#* }))
+	ny=$y; nm=$((m + 1)); [ "$nm" -gt 12 ] && { nm=1; ny=$((y + 1)); }
+	printf '%s %s' $(( $(days_from_civil "$y" "$m" 1) * 86400 )) $(( $(days_from_civil "$ny" "$nm" 1) * 86400 ))
+}
+
+# Monthly spend limit: time to reset and percentage, colored like the other limits,
+# then the pace meter judged over the month. The reading is Claude Code's cached
+# usage block, so it takes the same staleness cutoff and account guard as the
+# per-model buckets. A non-numeric percent arrives as the "x" sentinel and hides
+# the field rather than rendering 0%.
+fmt_month_limit() {
+	case "$cj_spend" in ''|*[!0-9]*) return ;; esac
+	cached_usage_is_fresh || return
+	local bounds start end
+	bounds=$(month_bounds); start=${bounds% *}; end=${bounds#* }
+	printf '%s%s' "$(fmt_limit "$cj_spend" "$end")" "$(fmt_pace "$cj_spend" "$end" $((end - start)))"
 }
 
 # Shorten model name, append context size (e.g. "Opus 4.6 (1M context)" -> "O4.6·1M")
@@ -641,7 +692,10 @@ if [ -n "$limit_5h" ]; then
 		[ -n "$model_parts" ] && [ -n "$pace_parts" ] && limit_parts="${limit_parts} ·"
 		limit_parts="${limit_parts}${pace_parts}"
 	fi
-	parts="${parts} | ${limit_parts}"
 fi
+# The monthly spend cap stands on its own: a usage-based plan has no 5h or 7d window.
+month_parts=$(fmt_month_limit)
+[ -n "$month_parts" ] && limit_parts="${limit_parts:+${limit_parts} · }${month_parts}"
+[ -n "$limit_parts" ] && parts="${parts} | ${limit_parts}"
 parts="${parts} | ${cost_fmt}${RESET}"
 printf '%b' "$parts"
