@@ -27,13 +27,14 @@ while IFS= read -r _line; do _f[$((_i++))]=$_line; done < <(echo "$input" | jq -
 	(($u.input_tokens // 0) + ($u.cache_creation_input_tokens // 0) + ($u.cache_read_input_tokens // 0)),
 	(.context_window.context_window_size // 0),
 	(.cost.total_api_duration_ms // 0),
-	(.exceeds_200k_tokens // false)
+	(.exceeds_200k_tokens // false),
+	(.cost.total_duration_ms // 0 | floor)
 ')
 session_id=${_f[0]}  model=${_f[1]}  cwd=${_f[2]}  project_dir=${_f[3]}
 agent_name=${_f[4]}  worktree_name=${_f[5]}
 limit_5h=${_f[6]}  limit_5h_reset=${_f[7]}  limit_7d=${_f[8]}  limit_7d_reset=${_f[9]}
 cost=${_f[10]}  ctx_tokens=${_f[11]}  ctx_max=${_f[12]}  api_ms=${_f[13]}
-exceeds_200k=${_f[14]}
+exceeds_200k=${_f[14]}  session_ms=${_f[15]}
 STATE_FILE="/tmp/claude-statusline-${session_id}"
 NEWROUND_FILE="/tmp/claude-statusline-newround-${session_id}"
 
@@ -85,6 +86,17 @@ STATUSLINE_PACE_GAMMA="${STATUSLINE_PACE_GAMMA:-1.5}"
 # (3600000) its own reader returns null, so a block older than an hour is one
 # Claude Code itself discards, and this field hides rather than showing it.
 STATUSLINE_MODEL_USAGE_MAX_AGE="${STATUSLINE_MODEL_USAGE_MAX_AGE:-3600}"
+
+# The monthly spend field keeps a cached reading for a day, not an hour. A monthly
+# figure hours old still paces correctly, and the local estimate below covers what
+# was spent since. Claude Code refreshes the block on its own at some session starts.
+STATUSLINE_SPEND_MAX_AGE="${STATUSLINE_SPEND_MAX_AGE:-86400}"
+# One ledger file per session: "<fetch epoch> <baseline cost> <latest cost>
+# <updated epoch> <cached used $>". Each session writes only its own file.
+SPEND_LEDGER_DIR="$HOME/.claude-statusline/spend"
+# One line per cache refresh a session noticed: the real figure and the estimate
+# just before it, so the estimate's accuracy and the refresh rate can be measured.
+SPEND_FETCH_LOG="$HOME/.claude-statusline/usage-cache-fetches.jsonl"
 
 # Build a bar string: `filled` solid cells (█) out of `width`, the rest empty (░).
 bar_of() {
@@ -230,6 +242,7 @@ fmt_duration() {
 fmt_limit() {
 	local pct=$1
 	local reset_ts=$2
+	local marker=${3:-}
 	if [ -z "$pct" ]; then
 		return
 	fi
@@ -248,7 +261,7 @@ fmt_limit() {
 	else
 		label="?"
 	fi
-	printf '%b%s %s%%%b' "$color" "$label" "$pct" "$NORMAL"
+	printf '%b%s %s%s%%%b' "$color" "$label" "$marker" "$pct" "$NORMAL"
 }
 
 # ~/.claude.json is read ONCE per render, because two fields live in it and the
@@ -278,7 +291,7 @@ fmt_limit() {
 # would print "F 0%", inventing the most reassuring possible value for a number
 # you throttle against.
 claude_json="${STATUSLINE_JSON_PATH:-$HOME/.claude.json}"
-cj_org="" cj_fetched=0 cj_buckets="" cj_spend=""
+cj_org="" cj_fetched=0 cj_buckets="" cj_spend="" cj_spend_used="" cj_spend_limit=""
 if [ -f "$claude_json" ]; then
 	while IFS= read -r _line; do
 		case "$_line" in
@@ -286,6 +299,7 @@ if [ -f "$claude_json" ]; then
 			fetched:*) cj_fetched=${_line#fetched:} ;;
 			bucket:*)  cj_buckets="${cj_buckets}${_line#bucket:}"$'\n' ;;
 			spend:*)   cj_spend=${_line#spend:} ;;
+			spendamt:*) read -r cj_spend_used cj_spend_limit <<< "${_line#spendamt:}" ;;
 		esac
 	done < <(jq -r '
 		(.cachedUsageUtilization // {}) as $u |
@@ -294,6 +308,13 @@ if [ -f "$claude_json" ]; then
 		("fetched:" + (if $mine then (($u.fetchedAtMs // 0) / 1000 | floor) else 0 end | tostring)),
 		(if $mine and ($u.utilization.spend.enabled == true) then
 			"spend:" + ($u.utilization.spend.percent | if type == "number" then floor | tostring else "x" end)
+		 else empty end),
+		(if $mine and ($u.utilization.spend.enabled == true) then
+			$u.utilization.spend as $s
+			| select(([$s.used.amount_minor, $s.limit.amount_minor, $s.used.exponent, $s.limit.exponent]
+				| map(type) | unique) == ["number"] and $s.limit.amount_minor > 0)
+			| "spendamt:" + ($s.used.amount_minor / pow(10; $s.used.exponent) | tostring)
+				+ " " + ($s.limit.amount_minor / pow(10; $s.limit.exponent) | tostring)
 		 else empty end),
 		(if $mine then
 			$u.utilization.limits[]?
@@ -523,7 +544,9 @@ fmt_pace() {
 # every time it appeared, and it spent a cell saying so. The cutoff is what keeps a
 # genuinely stale number off the line, and it does that whether or not an age is
 # printed beside it.
+# $1 = the cutoff in seconds (default the per-model one).
 cached_usage_is_fresh() {
+	local max_age=${1:-$STATUSLINE_MODEL_USAGE_MAX_AGE}
 	case "$cj_fetched" in ''|*[!0-9]*) return 1 ;; esac
 	[ "$cj_fetched" -le 0 ] && return 1
 	local age=$((now - cj_fetched))
@@ -531,7 +554,7 @@ cached_usage_is_fresh() {
 	# cutoff comparison below false and buys the reads-as-current outcome that
 	# cutoff exists to prevent.
 	[ "$age" -lt 0 ] && return 1
-	[ "$age" -le "$STATUSLINE_MODEL_USAGE_MAX_AGE" ]
+	[ "$age" -le "$max_age" ]
 }
 
 fmt_model_usage() {
@@ -588,10 +611,67 @@ month_bounds() {
 # the field rather than rendering 0%.
 fmt_month_limit() {
 	case "$cj_spend" in ''|*[!0-9]*) return ;; esac
-	cached_usage_is_fresh || return
-	local bounds start end
+	cached_usage_is_fresh "$STATUSLINE_SPEND_MAX_AGE" || return
+	local bounds start end pct=$cj_spend marker="" est
+	if [ -n "$cj_spend_used" ] && [ -n "$cj_spend_limit" ]; then
+		spend_ledger_update
+		est=$(spend_estimate "$cj_fetched" "$cj_spend_used")
+		pct=${est% *}; [ "${est#* }" = "1" ] && marker="~"
+	fi
 	bounds=$(month_bounds); start=${bounds% *}; end=${bounds#* }
-	printf '%s%s' "$(fmt_limit "$cj_spend" "$end")" "$(fmt_pace "$cj_spend" "$end" $((end - start)))"
+	printf '%s%s' "$(fmt_limit "$pct" "$end" "$marker")" "$(fmt_pace "$pct" "$end" $((end - start)))"
+}
+
+# $1 = fetch epoch. Prints the dollars every session has spent since that fetch,
+# from the ledger files measured against it. A file from another fetch is skipped:
+# its spend is already inside a newer reading, or belongs to an older one.
+spend_ledger_sum() {
+	local files=("$SPEND_LEDGER_DIR"/*)
+	[ -e "${files[0]}" ] || { printf '0'; return; }
+	awk -v a="$1" '$1 == a && $3 > $2 { s += $3 - $2 } END { printf "%.4f", s + 0 }' "${files[@]}" 2>/dev/null
+}
+
+# $1 = fetch epoch, $2 = cached used dollars at that fetch. Prints "<pct> <1|0>":
+# the estimated percentage of the cap, floored, and whether local spend was added.
+spend_estimate() {
+	awk -v u="$2" -v d="$(spend_ledger_sum "$1")" -v l="$cj_spend_limit" \
+		'BEGIN { printf "%d %d", int((u + d) * 100 / l), (d >= 0.005) }'
+}
+
+# Writes this session's ledger file. A session with no file counts from $0 when it
+# started after the fetch (a new session's cost starts at zero), and from its
+# current cost when it started before (that spend is inside the cached reading). A file measured from an older fetch rebaselines
+# to the current cost, because the new reading already holds what was spent, and
+# logs the refresh. A cost below its baseline (a reset) counts from zero again.
+spend_ledger_update() {
+	local own="$SPEND_LEDGER_DIR/$session_id" old_anchor="" base="" latest="" upd="" old_used="" baseline=0
+	case "$session_id" in ''|*/*) return ;; esac
+	{ mkdir -p "$SPEND_LEDGER_DIR"; } 2>/dev/null || return
+	[ -r "$own" ] && read -r old_anchor base latest upd old_used < "$own"
+	if [ "$old_anchor" = "$cj_fetched" ]; then
+		baseline=$base
+		awk -v c="$cost" -v b="$base" 'BEGIN { exit !(c < b) }' && baseline=0
+	elif [ -n "$old_anchor" ]; then
+		spend_log_refresh "$old_anchor" "$old_used"
+		baseline=$cost
+	elif [ $(( now - ${session_ms:-0} / 1000 )) -lt "$cj_fetched" ]; then
+		baseline=$cost
+	fi
+	{ printf '%s %s %s %s %s\n' "$cj_fetched" "$baseline" "$cost" "$now" "$cj_spend_used" > "$own.tmp.$$" \
+		&& mv -f "$own.tmp.$$" "$own"; } 2>/dev/null
+}
+
+# $1 = the fetch this session was measured from, $2 = the used dollars then.
+# Appends one line for the refresh, unless another session already moved to it
+# (that session logged it). Prunes ledger files untouched for a week.
+spend_log_refresh() {
+	local files=("$SPEND_LEDGER_DIR"/*) before
+	[ -n "$2" ] || return
+	awk -v a="$cj_fetched" '$1 == a { found = 1 } END { exit !found }' "${files[@]}" 2>/dev/null && return
+	before=$(spend_estimate "$1" "$2"); before=${before% *}
+	{ printf '{"fetched":%s,"seen":%s,"session":"%s","previous_fetched":%s,"used_usd":%s,"limit_usd":%s,"estimate_before_pct":%s}\n' \
+		"$cj_fetched" "$now" "$session_id" "$1" "$cj_spend_used" "$cj_spend_limit" "$before" >> "$SPEND_FETCH_LOG"; } 2>/dev/null
+	find "$SPEND_LEDGER_DIR" -type f -mtime +7 -delete 2>/dev/null
 }
 
 # Shorten model name, append context size (e.g. "Opus 4.6 (1M context)" -> "O4.6·1M")

@@ -20,6 +20,7 @@ unset STATUSLINE_PACE_HORIZON_TS
 unset STATUSLINE_PACE_SHOW_ON_PACE
 unset STATUSLINE_PACE_SHOW_COLD
 unset STATUSLINE_MONTH_BOUNDS
+unset STATUSLINE_SPEND_MAX_AGE
 unset STATUSLINE_MODEL_USAGE_MAX_AGE
 unset SUBAGENT_MODE_STATE_DIR SESSION_COUNTS_DIR
 unset ANTHROPIC_API_KEY
@@ -1124,11 +1125,17 @@ sp_json_write 60 "$(spend_of 53)"
 raw=$(run_spend)
 assert_contains "53% is yellow" "$raw" $'\033[33m15d0h 53%'
 
-# Past Claude Code's own 1h read cutoff, the reading is hidden.
+# The monthly field keeps a reading for STATUSLINE_SPEND_MAX_AGE (default 24h), not
+# Claude Code's 1h cutoff: a monthly figure a few hours old still paces correctly,
+# and the local estimate covers the gap. Past 24h it hides.
 reset_state
 sp_json_write 7200 "$(spend_of 53)"
 out=$(run_spend | strip_ansi)
-assert_not_contains "stale spend reading hides the field" "$out" "53%"
+assert_contains "2h-old spend reading still renders" "$out" "53%"
+reset_state
+sp_json_write 90000 "$(spend_of 53)"
+out=$(run_spend | strip_ansi)
+assert_not_contains "25h-old spend reading hides the field" "$out" "53%"
 
 # Another account's cached block is not this account's spend. The account guard
 # zeroes the fetch time, so the freshness check hides the field; the spend line's
@@ -1207,6 +1214,109 @@ sp_json_write 60 "$(spend_of 53)"
 out=$(pace_json 12 604000 | STATUSLINE_JSON_PATH="$SP_FIXTURE" \
 	STATUSLINE_MONTH_BOUNDS="$(half_month_bounds)" bash "$STATUSLINE" | strip_ansi)
 assert_contains "monthly field follows the 7d limit" "$out" "12% · 15d0h 53%"
+
+echo ""
+echo "=== Monthly spend: local estimate between cache refreshes ==="
+
+# Between refreshes, the field adds what local sessions spent since the cached
+# fetch: each session keeps one ledger file under ~/.claude-statusline/spend/
+# ("<fetch epoch> <baseline cost> <latest cost> <updated epoch> <cached used $>").
+# The estimate is (cached used + sum of latest - baseline) / limit, marked "~".
+LEDGER="$HOME/.claude-statusline/spend"
+FETCH_LOG="$HOME/.claude-statusline/usage-cache-fetches.jsonl"
+
+# $1 age seconds, $2 used dollars, $3 limit dollars. Amounts in minor units, as cached.
+sp_amt_write() {
+	sp_json_write "$1" "$(printf '{"percent":%s,"enabled":true,"used":{"amount_minor":%s,"exponent":2},"limit":{"amount_minor":%s,"exponent":2}}' \
+		$(( $2 * 100 / $3 )) $(( $2 * 100 )) $(( $3 * 100 )))"
+}
+fetched_of_fixture() { jq '.cachedUsageUtilization.fetchedAtMs / 1000 | floor' "$SP_FIXTURE"; }
+
+# $1 session cost. Uses the half-month bounds and the live-shaped null payload.
+run_est() {
+	printf '{"session_id":"%s","model":{"display_name":"Opus 5.5"},"workspace":{"current_dir":"/x","project_dir":"/x"},"cost":{"total_cost_usd":%s,"total_api_duration_ms":60000},"context_window":{"current_usage":{"input_tokens":10000},"context_window_size":1000000},"rate_limits":null}' "$SESSION" "$1" \
+		| STATUSLINE_JSON_PATH="$SP_FIXTURE" STATUSLINE_MONTH_BOUNDS="$(half_month_bounds)" bash "$STATUSLINE" | strip_ansi
+}
+
+# A new session counts from $0: $10 spent on a $50-of-$100 reading is ~60%.
+reset_state; rm -rf "$LEDGER" "$FETCH_LOG"
+sp_amt_write 60 50 100
+out=$(run_est 10)
+assert_contains "own spend since the fetch is added and marked" "$out" "15d0h ~60%"
+
+# A session older than the fetch with no ledger file (one running when the ledger
+# first shipped) already has its spend so far inside the cached reading, so it
+# counts from its current cost. 7200s old against a fetch 60s ago adds nothing.
+reset_state; rm -rf "$LEDGER"
+sp_amt_write 60 50 100
+out=$(printf '{"session_id":"%s","model":{"display_name":"Opus 5.5"},"workspace":{"current_dir":"/x","project_dir":"/x"},"cost":{"total_cost_usd":10,"total_duration_ms":7200000,"total_api_duration_ms":60000},"context_window":{"current_usage":{"input_tokens":10000},"context_window_size":1000000},"rate_limits":null}' "$SESSION" \
+	| STATUSLINE_JSON_PATH="$SP_FIXTURE" STATUSLINE_MONTH_BOUNDS="$(half_month_bounds)" bash "$STATUSLINE" | strip_ansi)
+assert_contains "a session older than the fetch counts from its current cost" "$out" "15d0h 50%"
+
+# Another session's spend against the same fetch adds in too: $10 + $5 = ~65%.
+reset_state; rm -rf "$LEDGER"
+sp_amt_write 60 50 100
+mkdir -p "$LEDGER"
+printf '%s 2 7 %s 50\n' "$(fetched_of_fixture)" "$(date +%s)" > "$LEDGER/other-session"
+out=$(run_est 10)
+assert_contains "other sessions' spend since the fetch adds in" "$out" "~65%"
+
+# A session file measured from an older fetch is already inside the new reading.
+reset_state; rm -rf "$LEDGER"
+sp_amt_write 60 50 100
+mkdir -p "$LEDGER"
+printf '%s 2 7 %s 40\n' "$(( $(fetched_of_fixture) - 3600 ))" "$(date +%s)" > "$LEDGER/other-session"
+out=$(run_est 10)
+assert_contains "a file from an older fetch is ignored" "$out" "~60%"
+
+# This session's own file from an older fetch rebaselines: its spend so far is in
+# the new reading, so nothing is added and the "~" drops.
+reset_state; rm -rf "$LEDGER" "$FETCH_LOG"
+sp_amt_write 60 50 100
+mkdir -p "$LEDGER"
+printf '%s 0 4 %s 40\n' "$(( $(fetched_of_fixture) - 3600 ))" "$(date +%s)" > "$LEDGER/$SESSION"
+out=$(run_est 10)
+assert_contains "a new fetch rebaselines this session" "$out" "15d0h 50%"
+assert_not_contains "nothing added means no estimate marker" "$out" "~"
+
+# That rebaseline logs the refresh once, with the estimate just before it:
+# $40 cached at the old fetch plus this session's $4 since = 44% of $100.
+lines=$(wc -l < "$FETCH_LOG" 2>/dev/null || echo 0)
+assert_contains "the refresh is logged" "$lines" "1"
+logged=$(jq -c '{used: .used_usd, before: .estimate_before_pct}' "$FETCH_LOG" 2>/dev/null || true)
+assert_contains "the log carries the real and the estimated figure" "$logged" '{"used":50,"before":44}'
+run_est 11 > /dev/null
+lines=$(wc -l < "$FETCH_LOG" 2>/dev/null || echo 0)
+assert_contains "a second render of the same fetch logs nothing" "$lines" "1"
+
+# Another session that already moved to the new fetch logged it, so this one does not.
+reset_state; rm -rf "$LEDGER" "$FETCH_LOG"
+sp_amt_write 60 50 100
+mkdir -p "$LEDGER"
+printf '%s 0 4 %s 40\n' "$(( $(fetched_of_fixture) - 3600 ))" "$(date +%s)" > "$LEDGER/$SESSION"
+printf '%s 3 3 %s 50\n' "$(fetched_of_fixture)" "$(date +%s)" > "$LEDGER/first-to-see-it"
+run_est 10 > /dev/null
+assert_not_contains "a refresh another session saw first is not logged again" "$(ls "$HOME/.claude-statusline")" "usage-cache-fetches"
+
+# A session cost that falls below its baseline (a reset) counts from $0 again.
+reset_state; rm -rf "$LEDGER"
+sp_amt_write 60 50 100
+mkdir -p "$LEDGER"
+printf '%s 20 20 %s 50\n' "$(fetched_of_fixture)" "$(date +%s)" > "$LEDGER/$SESSION"
+out=$(run_est 3)
+assert_contains "a cost reset counts from zero" "$out" "~53%"
+
+# A $0 limit would divide by zero: the cached percentage renders instead.
+reset_state; rm -rf "$LEDGER"
+sp_json_write 60 '{"percent":53,"enabled":true,"used":{"amount_minor":5000,"exponent":2},"limit":{"amount_minor":0,"exponent":2}}'
+out=$(run_est 10)
+assert_contains "a zero limit falls back to the cached percent" "$out" "15d0h 53%"
+
+# Without cached amounts, the percentage renders as cached, with no estimate.
+reset_state; rm -rf "$LEDGER"
+sp_json_write 60 "$(spend_of 53)"
+out=$(run_est 10)
+assert_contains "no cached amounts: cached percent, no marker" "$out" "15d0h 53%"
 
 rm -rf "$SP_DIR"
 

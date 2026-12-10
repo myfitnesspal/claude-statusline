@@ -342,9 +342,10 @@ to render. The plan's limit is a monthly spend cap. Claude Code caches it in the
 ```
 
 The field reads `spend.percent`, floored, and renders it through `fmt_limit` with the
-same colors as the other limits. It takes every guard the per-model buckets take: the
-account check, the one-hour staleness cutoff, and the non-numeric sentinel that hides
-the field rather than rendering 0%. A cap with `enabled` other than `true` is no limit,
+same colors as the other limits. It takes the per-model buckets' account check and the
+non-numeric sentinel that hides the field rather than rendering 0%. Its staleness
+cutoff is `STATUSLINE_SPEND_MAX_AGE` (a day), not the one-hour cutoff: a monthly figure
+hours old still paces correctly, and the estimate below covers the gap. A cap with `enabled` other than `true` is no limit,
 and the field hides.
 
 The cached block carries no reset time. Spend caps reset on the 1st of the month
@@ -358,6 +359,34 @@ The pace meter is the 7d meter with the month as its window: `fmt_pace` takes th
 window length as an argument. The extrapolation floor scales with it (the first 5%,
 about a day and a half of a month), and `STATUSLINE_PACE_WORK` applies the same way.
 The field follows any 5-hour, 7-day, or per-model field after a dot.
+
+### The estimate between refreshes
+
+The cache refreshes on `/usage`, and apparently at some session starts: on
+2026-12-10 it refreshed 18 seconds after a session started with no `/usage` run, and
+two later session starts did not refresh it. Between refreshes the field adds local
+spend to the cached `spend.used` amount and marks the result `~`.
+
+Reading `usage-history.jsonl` on every render is too slow (71 MB on 2026-12-10), so
+each session keeps one ledger file, `~/.claude-statusline/spend/<session id>`:
+`<fetch epoch> <baseline cost> <latest cost> <updated epoch> <cached used $>`. A session
+writes only its own file, through a pid-suffixed temporary and a rename. The estimate
+is `(cached used + sum of latest - baseline over files measured from the current
+fetch) / limit`.
+
+The baseline is what the cached reading already holds of that session's spend:
+
+- A session with no file that started after the fetch counts from $0.
+- A session with no file that started before the fetch (`cost.total_duration_ms` says
+  when) counts from its current cost.
+- A file measured from an older fetch rebaselines to the current cost.
+- A cost below its baseline is a reset and counts from $0.
+
+Local cost is priced at list rates, while the cap bills at a discount, so the estimate
+runs slightly high. Spend outside Claude Code on this machine is not counted. The first
+session to notice a refresh appends one line to
+`~/.claude-statusline/usage-cache-fetches.jsonl` with the real figure and the estimate
+just before it, and prunes ledger files untouched for a week.
 
 ## Auto-Compact Threshold Derivation
 
@@ -384,7 +413,8 @@ Approximated as `ctx_max - 33000`. Override with `STATUSLINE_COMPACT_OVERHEAD` e
 | `STATUSLINE_PACE_WORK` | unset | Your weekly work schedule (`"<days> <start>-<end>"` local 24h, e.g. `"Mon-Fri 09-18"`; days a range like `Mon-Fri` or a comma list like `Mon,Wed,Fri`; hours `HH` or `HH:MM`). The 7d pace meter judges pace against your work schedule instead of the reset (see below). Unset = judge to the reset. |
 | `STATUSLINE_PACE_HORIZON_TS` | unset | Absolute-epoch override of the computed horizon (advanced / tests). Takes precedence over `STATUSLINE_PACE_WORK`. |
 | `STATUSLINE_JSON_PATH` | `~/.claude.json` | Credential file the auth/plan letter reads (tests point it at fixtures). |
-| `STATUSLINE_MODEL_USAGE_MAX_AGE` | 3600 | Seconds of age on Claude Code's cached usage reading past which the per-model field and the monthly field are hidden. Default matches Claude Code's own read cutoff (`wen`). |
+| `STATUSLINE_MODEL_USAGE_MAX_AGE` | 3600 | Seconds of age on Claude Code's cached usage reading past which the per-model field is hidden. Default matches Claude Code's own read cutoff (`wen`). |
+| `STATUSLINE_SPEND_MAX_AGE` | 86400 | Seconds of age on the cached monthly spend reading past which the monthly field is hidden. |
 | `STATUSLINE_MONTH_BOUNDS` | unset | `"<start> <end>"` epochs overriding the monthly window (tests). Unset = the current calendar month in UTC. |
 | `SESSION_COUNTS_DIR` | `/tmp` | Directory of the per-session counts file the session-signals segment reads. Shared with the claude-config hooks that write it, so tests isolate both sides with one variable. |
 
