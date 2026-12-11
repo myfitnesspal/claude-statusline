@@ -27,13 +27,14 @@ while IFS= read -r _line; do _f[$((_i++))]=$_line; done < <(echo "$input" | jq -
 	(($u.input_tokens // 0) + ($u.cache_creation_input_tokens // 0) + ($u.cache_read_input_tokens // 0)),
 	(.context_window.context_window_size // 0),
 	(.cost.total_api_duration_ms // 0),
-	(.exceeds_200k_tokens // false)
+	(.exceeds_200k_tokens // false),
+	(.cost.total_duration_ms // 0 | floor)
 ')
 session_id=${_f[0]}  model=${_f[1]}  cwd=${_f[2]}  project_dir=${_f[3]}
 agent_name=${_f[4]}  worktree_name=${_f[5]}
 limit_5h=${_f[6]}  limit_5h_reset=${_f[7]}  limit_7d=${_f[8]}  limit_7d_reset=${_f[9]}
 cost=${_f[10]}  ctx_tokens=${_f[11]}  ctx_max=${_f[12]}  api_ms=${_f[13]}
-exceeds_200k=${_f[14]}
+exceeds_200k=${_f[14]}  session_ms=${_f[15]}
 STATE_FILE="/tmp/claude-statusline-${session_id}"
 NEWROUND_FILE="/tmp/claude-statusline-newround-${session_id}"
 
@@ -56,16 +57,17 @@ GREEN='\033[32m'
 YELLOW='\033[33m'
 ORANGE='\033[38;5;208m'
 RED='\033[31m'
+MAGENTA='\033[35m'
 COLD='\033[38;5;33m'   # under-pace (cool blue, legible on light and dark)
 NORMAL='\033[38;5;245m'
 RESET='\033[0m'
 
-# Bar widths, in cells. Two bars use them: the context usage bar and the 7d
-# pace meter. Independent knobs (env-overridable) so either can be tuned
+# Bar widths, in cells. Two kinds of bar use them: the context usage bar and the
+# pace meters (7d and monthly). Independent knobs (env-overridable) so either can be tuned
 # alone; set them equal for a matched look.
 STATUSLINE_CTX_BAR_WIDTH="${STATUSLINE_CTX_BAR_WIDTH:-8}"
 STATUSLINE_PACE_BAR_WIDTH="${STATUSLINE_PACE_BAR_WIDTH:-8}"
-# 7d pace meter tuning. STATUSLINE_PACE_TOL is the on-pace dead-band as a percent of urgency
+# Pace meter tuning. STATUSLINE_PACE_TOL is the on-pace dead-band as a percent of urgency
 # (0-100): urgency below it reads empty/on-pace. STATUSLINE_PACE_GAMMA shapes the response above
 # the band — 1 = linear, 1.5 (default) / 2 / 3 keep the low end flatter,
 # ramping up only as correcting gets urgent.
@@ -84,6 +86,17 @@ STATUSLINE_PACE_GAMMA="${STATUSLINE_PACE_GAMMA:-1.5}"
 # (3600000) its own reader returns null, so a block older than an hour is one
 # Claude Code itself discards, and this field hides rather than showing it.
 STATUSLINE_MODEL_USAGE_MAX_AGE="${STATUSLINE_MODEL_USAGE_MAX_AGE:-3600}"
+
+# The monthly spend field keeps a cached reading for a day, not an hour. A monthly
+# figure hours old still paces correctly, and the local estimate below covers what
+# was spent since. Claude Code refreshes the block on its own at some session starts.
+STATUSLINE_SPEND_MAX_AGE="${STATUSLINE_SPEND_MAX_AGE:-86400}"
+# One ledger file per session: "<fetch epoch> <baseline cost> <latest cost>
+# <updated epoch> <cached used $>". Each session writes only its own file.
+SPEND_LEDGER_DIR="$HOME/.claude-statusline/spend"
+# One line per cache refresh a session noticed: the real figure and the estimate
+# just before it, so the estimate's accuracy and the refresh rate can be measured.
+SPEND_FETCH_LOG="$HOME/.claude-statusline/usage-cache-fetches.jsonl"
 
 # Build a bar string: `filled` solid cells (█) out of `width`, the rest empty (░).
 bar_of() {
@@ -229,6 +242,7 @@ fmt_duration() {
 fmt_limit() {
 	local pct=$1
 	local reset_ts=$2
+	local marker=${3:-}
 	if [ -z "$pct" ]; then
 		return
 	fi
@@ -247,13 +261,14 @@ fmt_limit() {
 	else
 		label="?"
 	fi
-	printf '%b%s %s%%%b' "$color" "$label" "$pct" "$NORMAL"
+	printf '%b%s %s%s%%%b' "$color" "$label" "$marker" "$pct" "$NORMAL"
 }
 
 # ~/.claude.json is read ONCE per render, because two fields live in it and the
 # file is ~200KB of JSON: the OAuth account's organization type (the auth letter)
-# and Claude Code's cached usage response (the per-model weekly buckets). One jq
-# pass emits both, tagged by line, rather than parsing the file twice.
+# and Claude Code's cached usage response (the per-model weekly buckets and the
+# monthly spend percentage). One jq pass emits them, tagged by line, rather than
+# parsing the file twice.
 #
 # STATUSLINE_JSON_PATH overrides the location (tests point it at fixtures).
 #
@@ -276,19 +291,31 @@ fmt_limit() {
 # would print "F 0%", inventing the most reassuring possible value for a number
 # you throttle against.
 claude_json="${STATUSLINE_JSON_PATH:-$HOME/.claude.json}"
-cj_org="" cj_fetched=0 cj_buckets=""
+cj_org="" cj_fetched=0 cj_buckets="" cj_spend="" cj_spend_used="" cj_spend_limit=""
 if [ -f "$claude_json" ]; then
 	while IFS= read -r _line; do
 		case "$_line" in
 			org:*)     cj_org=${_line#org:} ;;
 			fetched:*) cj_fetched=${_line#fetched:} ;;
 			bucket:*)  cj_buckets="${cj_buckets}${_line#bucket:}"$'\n' ;;
+			spend:*)   cj_spend=${_line#spend:} ;;
+			spendamt:*) read -r cj_spend_used cj_spend_limit <<< "${_line#spendamt:}" ;;
 		esac
 	done < <(jq -r '
 		(.cachedUsageUtilization // {}) as $u |
 		(($u.accountUuid // "") == (.oauthAccount.accountUuid // "\u0000")) as $mine |
 		(if .oauthAccount then "org:" + (.oauthAccount.organizationType // "unknown") else "org:" end),
 		("fetched:" + (if $mine then (($u.fetchedAtMs // 0) / 1000 | floor) else 0 end | tostring)),
+		(if $mine and ($u.utilization.spend.enabled == true) then
+			"spend:" + ($u.utilization.spend.percent | if type == "number" then floor | tostring else "x" end)
+		 else empty end),
+		(if $mine and ($u.utilization.spend.enabled == true) then
+			$u.utilization.spend as $s
+			| select(([$s.used.amount_minor, $s.limit.amount_minor, $s.used.exponent, $s.limit.exponent]
+				| map(type) | unique) == ["number"] and $s.limit.amount_minor > 0)
+			| "spendamt:" + ($s.used.amount_minor / pow(10; $s.used.exponent) | tostring)
+				+ " " + ($s.limit.amount_minor / pow(10; $s.limit.exponent) | tostring)
+		 else empty end),
 		(if $mine then
 			$u.utilization.limits[]?
 			| select(.kind == "weekly_scoped")
@@ -408,7 +435,8 @@ pace_horizon() {
 	return 1
 }
 
-# 7d pace meter, appended to the 7d limit — a bidirectional gas-pedal gauge around
+# Pace meter, appended to the 7d limit and to the monthly spend limit. $3 is the
+# window length in seconds (default 7 days). A bidirectional gas-pedal gauge around
 # the cruise rate that would land you at exactly 100% used at the horizon. It shows
 # how far your foot is from cruise, WEIGHTED BY HOW LITTLE TIME IS LEFT to move it:
 #   wall = seconds until you'd hit 100% at your current average rate
@@ -434,12 +462,12 @@ pace_horizon() {
 fmt_pace() {
 	local pct=$1
 	local reset_ts=$2
+	local window=${3:-604800}
 	[ -z "$pct" ] && return
 	[ -z "$reset_ts" ] && return
 	[ "$pct" -le 0 ] && return
-	local now window remaining_reset elapsed horizon h remaining wall hot u tolp e cells w color
+	local now remaining_reset elapsed horizon h remaining wall hot u tolp e cells w color
 	now=$(date +%s)
-	window=604800
 	remaining_reset=$((reset_ts - now))
 	[ "$remaining_reset" -le 0 ] && return
 	[ "$remaining_reset" -gt "$window" ] && remaining_reset=$window
@@ -516,18 +544,25 @@ fmt_pace() {
 # every time it appeared, and it spent a cell saying so. The cutoff is what keeps a
 # genuinely stale number off the line, and it does that whether or not an age is
 # printed beside it.
+# $1 = the cutoff in seconds (default the per-model one).
+cached_usage_is_fresh() {
+	local max_age=${1:-$STATUSLINE_MODEL_USAGE_MAX_AGE}
+	case "$cj_fetched" in ''|*[!0-9]*) return 1 ;; esac
+	[ "$cj_fetched" -le 0 ] && return 1
+	local age=$((now - cj_fetched))
+	# A stamp in the future is not trustworthy. Without this, clock skew makes the
+	# cutoff comparison below false and buys the reads-as-current outcome that
+	# cutoff exists to prevent.
+	[ "$age" -lt 0 ] && return 1
+	[ "$age" -le "$max_age" ]
+}
+
 fmt_model_usage() {
 	# An early-out, not the guard: with no buckets the loop below reads one empty line
 	# and skips it on the empty-name check, so removing this line changes nothing.
 	[ -n "$cj_buckets" ] || return
-	case "$cj_fetched" in ''|*[!0-9]*) return ;; esac
-	[ "$cj_fetched" -le 0 ] && return
-	local age=$((now - cj_fetched)) initial pct color
-	# A stamp in the future is not trustworthy. Without this, clock skew makes the
-	# cutoff comparison below false and buys the reads-as-current outcome that
-	# cutoff exists to prevent.
-	[ "$age" -lt 0 ] && return
-	[ "$age" -gt "$STATUSLINE_MODEL_USAGE_MAX_AGE" ] && return
+	cached_usage_is_fresh || return
+	local initial pct color
 	# The first field is already a single uppercase alphanumeric character, produced
 	# by jq above; the second is a floored integer or the "x" sentinel. Both guards
 	# below are what turn a malformed value into an absent field rather than a
@@ -540,6 +575,108 @@ fmt_model_usage() {
 		[ "$pct" -ge 80 ] && color="$RED"
 		printf ' · %b%s %s%%%b' "$color" "$initial" "$pct" "$NORMAL"
 	done <<< "$cj_buckets"
+}
+
+# Days since 1970-01-01 for a proleptic Gregorian date. Pure arithmetic, so it runs
+# the same under BSD and GNU date. Howard Hinnant's days_from_civil, for years >= 0.
+# Example: days_from_civil 2026 12 1 -> 20788.
+days_from_civil() {
+	local y=$1 m=$2 d=$3 era yoe doy doe
+	[ "$m" -le 2 ] && y=$((y - 1))
+	era=$((y / 400)); yoe=$((y - era * 400))
+	if [ "$m" -gt 2 ]; then doy=$(( (153 * (m - 3) + 2) / 5 + d - 1 ))
+	else doy=$(( (153 * (m + 9) + 2) / 5 + d - 1 )); fi
+	doe=$((yoe * 365 + yoe / 4 - yoe / 100 + doy))
+	echo $((era * 146097 + doe - 719468))
+}
+
+# The spend cap's window as "<start> <end>" epochs: the current calendar month in
+# UTC. Caps reset on the 1st; the cached usage block carries no reset time, so the
+# window is derived from the calendar. STATUSLINE_MONTH_BOUNDS overrides it (tests).
+month_bounds() {
+	if [ -n "${STATUSLINE_MONTH_BOUNDS:-}" ]; then
+		printf '%s' "$STATUSLINE_MONTH_BOUNDS"
+		return
+	fi
+	local ym y m ny nm
+	ym=$(date -u +'%Y %m'); y=${ym% *}; m=$((10#${ym#* }))
+	ny=$y; nm=$((m + 1)); [ "$nm" -gt 12 ] && { nm=1; ny=$((y + 1)); }
+	printf '%s %s' $(( $(days_from_civil "$y" "$m" 1) * 86400 )) $(( $(days_from_civil "$ny" "$nm" 1) * 86400 ))
+}
+
+# Monthly spend limit: time to reset and percentage, colored like the other limits,
+# then the pace meter judged over the month. The reading is Claude Code's cached
+# usage block, so it takes the same staleness cutoff and account guard as the
+# per-model buckets. A non-numeric percent arrives as the "x" sentinel and hides
+# the field rather than rendering 0%.
+fmt_month_limit() {
+	case "$cj_spend" in ''|*[!0-9]*) return ;; esac
+	cached_usage_is_fresh "$STATUSLINE_SPEND_MAX_AGE" || return
+	local bounds start end pct=$cj_spend marker="" est
+	bounds=$(month_bounds); start=${bounds% *}; end=${bounds#* }
+	# A reading fetched before this month began is last month's spend.
+	[ "$cj_fetched" -lt "$start" ] && return
+	if [ -n "$cj_spend_used" ] && [ -n "$cj_spend_limit" ]; then
+		spend_ledger_update
+		est=$(spend_estimate "$cj_fetched" "$cj_spend_used")
+		pct=${est% *}; [ "${est#* }" = "1" ] && marker="~"
+	fi
+	printf '%s%s' "$(fmt_limit "$pct" "$end" "$marker")" "$(fmt_pace "$pct" "$end" $((end - start)))"
+}
+
+# $1 = fetch epoch. Prints the dollars every session has spent since that fetch,
+# from the ledger files measured against it. A file from another fetch is skipped:
+# its spend is already inside a newer reading, or belongs to an older one.
+spend_ledger_sum() {
+	local files=("$SPEND_LEDGER_DIR"/*)
+	[ -e "${files[0]}" ] || { printf '0'; return; }
+	awk -v a="$1" '$1 == a && $3 > $2 { s += $3 - $2 } END { printf "%.4f", s + 0 }' "${files[@]}" 2>/dev/null
+}
+
+# $1 = fetch epoch, $2 = cached used dollars at that fetch. Prints "<pct> <1|0>":
+# the estimated percentage of the cap, floored, and whether local spend was added.
+spend_estimate() {
+	awk -v u="$2" -v d="$(spend_ledger_sum "$1")" -v l="$cj_spend_limit" \
+		'BEGIN { printf "%d %d", int((u + d) * 100 / l), (d >= 0.005) }'
+}
+
+# Writes this session's ledger file. A session with no file counts from $0 when it
+# started after the fetch (a new session's cost starts at zero), and from its
+# current cost when it started before (that spend is inside the cached reading). A file measured from an older fetch rebaselines
+# to the current cost, because the new reading already holds what was spent, and
+# logs the refresh. A cost below its baseline (a reset) counts from zero again.
+spend_ledger_update() {
+	local own="$SPEND_LEDGER_DIR/$session_id" old_anchor="" base="" latest="" upd="" old_used="" baseline=0
+	case "$session_id" in ''|*/*) return ;; esac
+	{ mkdir -p "$SPEND_LEDGER_DIR"; } 2>/dev/null || return
+	[ -r "$own" ] && read -r old_anchor base latest upd old_used < "$own"
+	if [ "$old_anchor" = "$cj_fetched" ]; then
+		baseline=$base
+		awk -v c="$cost" -v b="$base" 'BEGIN { exit !(c < b) }' && baseline=0
+	elif [ -n "$old_anchor" ]; then
+		spend_log_refresh "$old_anchor" "$old_used"
+		baseline=$cost
+	elif [ $(( now - ${session_ms:-0} / 1000 )) -lt "$cj_fetched" ]; then
+		baseline=$cost
+	fi
+	# The temporary is dot-prefixed so the ledger glob never lists it: a sum that
+	# listed it and then lost it to the rename made awk abort and drop the estimate.
+	local tmp="$SPEND_LEDGER_DIR/.tmp.$session_id.$$"
+	{ printf '%s %s %s %s %s\n' "$cj_fetched" "$baseline" "$cost" "$now" "$cj_spend_used" > "$tmp" \
+		&& mv -f "$tmp" "$own"; } 2>/dev/null
+}
+
+# $1 = the fetch this session was measured from, $2 = the used dollars then.
+# Appends one line for the refresh, unless another session already moved to it
+# (that session logged it). Prunes ledger files untouched for a week.
+spend_log_refresh() {
+	local files=("$SPEND_LEDGER_DIR"/*) before
+	[ -n "$2" ] || return
+	awk -v a="$cj_fetched" '$1 == a { found = 1 } END { exit !found }' "${files[@]}" 2>/dev/null && return
+	before=$(spend_estimate "$1" "$2"); before=${before% *}
+	{ printf '{"fetched":%s,"seen":%s,"session":"%s","previous_fetched":%s,"used_usd":%s,"limit_usd":%s,"estimate_before_pct":%s}\n' \
+		"$cj_fetched" "$now" "$session_id" "$1" "$cj_spend_used" "$cj_spend_limit" "$before" >> "$SPEND_FETCH_LOG"; } 2>/dev/null
+	find "$SPEND_LEDGER_DIR" -type f -mtime +7 -delete 2>/dev/null
 }
 
 # Shorten model name, append context size (e.g. "Opus 4.6 (1M context)" -> "O4.6·1M")
@@ -584,6 +721,7 @@ fi
 # from the per-session counts file the claude-config hooks write
 # (hooks/session_signals.py, written by punctuation-glue.py on Stop and
 # session-freshness.py on UserPromptSubmit). Slips render as !N in red;
+# deviations a rule-enforcing hook refused as ×N in magenta;
 # corrections as ~N, yellow for one and orange from two, which is the
 # freshness hook's drift threshold. Each hides at zero, and with no counts
 # file nothing renders. Parsed with bash regex rather than a jq fork: the
@@ -596,10 +734,13 @@ sig_file="${SESSION_COUNTS_DIR:-/tmp}/claude-session-counts-${session_id}.json"
 # error to stderr on every render, and the redirect cannot reach that read.
 if [ -r "$sig_file" ]; then
 	sig_json=$(<"$sig_file")
-	sig_slips=0 sig_corr=0
+	sig_slips=0 sig_corr=0 sig_caught=0
 	[[ $sig_json =~ \"slips\":[[:space:]]*([0-9]+) ]] && sig_slips=${BASH_REMATCH[1]}
+	[[ $sig_json =~ \"caught\":[[:space:]]*([0-9]+) ]] && sig_caught=${BASH_REMATCH[1]}
 	[[ $sig_json =~ \"corrections\":[[:space:]]*([0-9]+) ]] && sig_corr=${BASH_REMATCH[1]}
 	[ "$sig_slips" -gt 0 ] && sig_status="${RED}!${sig_slips}"
+	[ "$sig_caught" -gt 0 ] &&
+		sig_status="${sig_status:+${sig_status} }${MAGENTA}×${sig_caught}"
 	if [ "$sig_corr" -gt 0 ]; then
 		sig_color=$YELLOW
 		[ "$sig_corr" -ge 2 ] && sig_color=$ORANGE
@@ -636,7 +777,10 @@ if [ -n "$limit_5h" ]; then
 		[ -n "$model_parts" ] && [ -n "$pace_parts" ] && limit_parts="${limit_parts} ·"
 		limit_parts="${limit_parts}${pace_parts}"
 	fi
-	parts="${parts} | ${limit_parts}"
 fi
+# The monthly spend cap stands on its own: a usage-based plan has no 5h or 7d window.
+month_parts=$(fmt_month_limit)
+[ -n "$month_parts" ] && limit_parts="${limit_parts:+${limit_parts} · }${month_parts}"
+[ -n "$limit_parts" ] && parts="${parts} | ${limit_parts}"
 parts="${parts} | ${cost_fmt}${RESET}"
 printf '%b' "$parts"

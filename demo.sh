@@ -35,7 +35,7 @@ unset STATUSLINE_CTX_BAR_WIDTH STATUSLINE_PACE_BAR_WIDTH
 unset STATUSLINE_PACE_TOL STATUSLINE_PACE_GAMMA
 unset STATUSLINE_PACE_WORK STATUSLINE_PACE_HORIZON_TS
 unset STATUSLINE_PACE_SHOW_ON_PACE STATUSLINE_PACE_SHOW_COLD
-unset STATUSLINE_MODEL_USAGE_MAX_AGE ANTHROPIC_API_KEY
+unset STATUSLINE_MODEL_USAGE_MAX_AGE STATUSLINE_MONTH_BOUNDS STATUSLINE_SPEND_MAX_AGE ANTHROPIC_API_KEY
 unset SUBAGENT_MODE_STATE_DIR SESSION_COUNTS_DIR
 
 # Every render appends a usage snapshot under $HOME, so $HOME is a throwaway here.
@@ -89,6 +89,12 @@ fixture 90 4 "$WORK/fresh.json"
 fixture 2430 21 "$WORK/aged.json"
 fixture 90 63 "$WORK/hot.json"
 printf '{"oauthAccount":{"organizationType":"claude_max","accountUuid":"a1"}}\n' > "$WORK/nobucket.json"
+# A usage-based plan: no 5h or 7d window, and a monthly spend cap 53% used.
+cat > "$WORK/spend.json" <<EOF
+{"oauthAccount":{"organizationType":"claude_enterprise","accountUuid":"a1"},
+ "cachedUsageUtilization":{"fetchedAtMs":$(( (now - 90) * 1000 )),"accountUuid":"a1",
+  "utilization":{"limits":[],"spend":{"percent":53,"enabled":true}}}}
+EOF
 
 emit_block() {
 	# 21% used with 477792s left is r=1, so the pace meter is on-pace and hides.
@@ -108,7 +114,13 @@ emit_block() {
 	render "past the 400K retrieval line, with the bucket and the pace meter both up" \
 		"Opus 5 (1M context)" 412000 1000000 14.20 3900000 true "$WORK/aged.json" 13.95
 
+	# 53% spent 858000s (~9.9 days) into a 31-day month reaches the cap around day
+	# 19, so the meter fills hot. 1821000s left renders 21d1h with 50 minutes of slack.
 	LIMITS=""
+	STATUSLINE_MONTH_BOUNDS="$((now - 858000)) $((now + 1821000))" \
+	render "usage-based plan: a monthly spend cap in place of the 5h and 7d windows" \
+		"Opus 5.5" 120000 1000000 6.28 300000 false "$WORK/spend.json" 5.90
+
 	render "no plan rate limits (API key, Bedrock, Vertex): the whole section is absent" \
 		"Sonnet 5 (200k)" 18000 200000 0.04 22000 false "$WORK/nobucket.json" 0.02
 }

@@ -19,6 +19,8 @@ unset STATUSLINE_PACE_WORK
 unset STATUSLINE_PACE_HORIZON_TS
 unset STATUSLINE_PACE_SHOW_ON_PACE
 unset STATUSLINE_PACE_SHOW_COLD
+unset STATUSLINE_MONTH_BOUNDS
+unset STATUSLINE_SPEND_MAX_AGE
 unset STATUSLINE_MODEL_USAGE_MAX_AGE
 unset SUBAGENT_MODE_STATE_DIR SESSION_COUNTS_DIR
 unset ANTHROPIC_API_KEY
@@ -31,6 +33,9 @@ SESSION="test-$$"
 # invocations append to the developer's real history file, and any mutation-testing
 # pass that reverses the append into a truncate destroys it. Nothing here needs the
 # real home: the auth fixture comes from STATUSLINE_JSON_PATH, which every test sets.
+# Resolved before the HOME move: a version-manager shim (asdf, pyenv) finds its
+# target through files under HOME and exits 126 under the scratch one.
+PYTHON3=$(python3 -c 'import sys; print(sys.executable)')
 TEST_HOME="/tmp/claude-statusline-home-$$"
 mkdir -p "$TEST_HOME"
 export HOME="$TEST_HOME"
@@ -765,6 +770,30 @@ assert_contains "slips then corrections after the bar, space separated" "$out" "
 raw=$(SESSION_COUNTS_DIR="$SIG_DIR" run_raw 100 500 10000 200 200000)
 assert_contains "two corrections are orange" "$raw" $'\033[38;5;208m~2'
 
+# Hook-caught deviations (refusals from rule-enforcing hooks) render as ×M in
+# magenta between slips and corrections, and hide at zero like the others.
+reset_state
+printf '{"slips": 1, "caught": 2, "corrections": 0}' > "$SIG_FILE"
+out=$(SESSION_COUNTS_DIR="$SIG_DIR" run 100 500 10000 200 200000)
+assert_contains "one slip and two caught render !1 ×2" "$out" "░ !1 ×2 |"
+
+reset_state
+printf '{"slips": 1, "caught": 2, "corrections": 3}' > "$SIG_FILE"
+out=$(SESSION_COUNTS_DIR="$SIG_DIR" run 100 500 10000 200 200000)
+assert_contains "all three render as slips, caught, corrections" "$out" "░ !1 ×2 ~3 |"
+
+reset_state
+printf '{"slips": 0, "caught": 3}' > "$SIG_FILE"
+out=$(SESSION_COUNTS_DIR="$SIG_DIR" run 100 500 10000 200 200000)
+assert_contains "caught deviations alone render ×3 with no slip sigil" "$out" "░ ×3 |"
+raw=$(SESSION_COUNTS_DIR="$SIG_DIR" run_raw 100 500 10000 200 200000)
+assert_contains "the caught count is magenta" "$raw" $'\033[35m×3'
+
+reset_state
+printf '{"slips": 2, "caught": 0}' > "$SIG_FILE"
+out=$(SESSION_COUNTS_DIR="$SIG_DIR" run 100 500 10000 200 200000)
+assert_contains "zero caught renders no caught sigil" "$out" "░ !2 |"
+
 # An unreadable counts file renders nothing and prints nothing: the segment
 # tests readability rather than existence, so the read never runs.
 reset_state
@@ -1016,6 +1045,312 @@ out=$(mock_json 100 500 10000 200 200000 \
 assert_not_contains "no plan limits hides the model bucket too" "$out" "F 50%"
 
 rm -rf "$MU_J_DIR"
+
+echo ""
+echo "=== Monthly spend limit and its pace meter ==="
+
+# A usage-based plan has no 5h or 7d window: the payload's rate_limits is null.
+# Its limit is a monthly spend cap, which Claude Code caches in ~/.claude.json as
+# cachedUsageUtilization.utilization.spend (percent 0-100). The field renders as
+# time-to-reset and percentage, followed by the same pace meter the 7d limit uses,
+# judged over the month. STATUSLINE_MONTH_BOUNDS ("<start> <end>" epochs) pins the
+# window so the pace arithmetic is deterministic.
+
+SP_DIR="/tmp/claude-statusline-spend-$$"
+mkdir -p "$SP_DIR"
+SP_FIXTURE="$SP_DIR/claude.json"
+
+# $1 = age of the cached fetch in seconds, $2 = the spend object,
+# $3 = accountUuid on the cached block (default matches the logged-in account).
+sp_json_write() {
+	local age=$1 spend=$2 cached_uuid=${3:-acct-1} fetched
+	fetched=$(( ($(date +%s) - age) * 1000 ))
+	cat > "$SP_FIXTURE" <<EOF
+{
+  "oauthAccount": { "organizationType": "claude_enterprise", "accountUuid": "acct-1" },
+  "cachedUsageUtilization": {
+    "fetchedAtMs": ${fetched},
+    "accountUuid": "${cached_uuid}",
+    "utilization": { "five_hour": null, "seven_day": null, "limits": [], "spend": ${spend} }
+  }
+}
+EOF
+}
+
+spend_of() { printf '{"percent":%s,"enabled":true}' "$1"; }
+
+# A payload shaped like the live one on a usage-based plan: rate_limits is null.
+no_limits_json() {
+	printf '{"session_id":"%s","model":{"display_name":"Opus 5.5"},"workspace":{"current_dir":"/x","project_dir":"/x"},"cost":{"total_cost_usd":1.50,"total_api_duration_ms":60000},"context_window":{"current_usage":{"input_tokens":10000},"context_window_size":1000000},"rate_limits":null}' "$SESSION"
+}
+
+# A 30-day month pinned at half elapsed. The extra 1800s keeps the reset label at
+# 15d0h however many seconds the render takes.
+half_month_bounds() {
+	local now
+	now=$(date +%s)
+	printf '%s %s' $((now - 1296000)) $((now + 1296000 + 1800))
+}
+
+run_spend() {
+	no_limits_json | STATUSLINE_JSON_PATH="$SP_FIXTURE" STATUSLINE_PACE_GAMMA=1 \
+		STATUSLINE_PACE_BAR_WIDTH=8 STATUSLINE_MONTH_BOUNDS="$(half_month_bounds)" "$@" bash "$STATUSLINE"
+}
+
+reset_state
+sp_json_write 60 "$(spend_of 53)"
+out=$(run_spend | strip_ansi)
+assert_contains "monthly field renders reset time and percentage" "$out" "| 15d0h 53%"
+
+# Hot: 80% at half elapsed. Expected cells, derived by hand from the gas-pedal formula:
+# wall = 20 * 15d / 80 = 3.75d; urgency = (15 - 3.75) / 15 = 750 permille;
+# past the 100 dead-band, (750 - 100) * 1000 / 900 = 722; 722 * 8 cells = 5.78 -> 6.
+reset_state
+sp_json_write 60 "$(spend_of 80)"
+raw=$(run_spend)
+out=$(printf '%s' "$raw" | strip_ansi)
+assert_contains "monthly hot pace fills the meter" "$out" "80% ██████░░"
+assert_contains "6-cell hot meter is red" "$raw" $'\033[31m██████'
+
+# On pace: 50% at half elapsed hides the meter, as it does for the 7d limit.
+reset_state
+sp_json_write 60 "$(spend_of 50)"
+out=$(run_spend | strip_ansi)
+assert_contains "monthly on pace keeps the percentage" "$out" "50%"
+assert_not_contains "monthly on pace hides the meter" "$out" "50% ░"
+
+# The 50% and 80% colors match the other limits.
+reset_state
+sp_json_write 60 "$(spend_of 53)"
+raw=$(run_spend)
+assert_contains "53% is yellow" "$raw" $'\033[33m15d0h 53%'
+
+# The monthly field keeps a reading for STATUSLINE_SPEND_MAX_AGE (default 24h), not
+# Claude Code's 1h cutoff: a monthly figure a few hours old still paces correctly,
+# and the local estimate covers the gap. Past 24h it hides.
+reset_state
+sp_json_write 7200 "$(spend_of 53)"
+out=$(run_spend | strip_ansi)
+assert_contains "2h-old spend reading still renders" "$out" "53%"
+reset_state
+sp_json_write 90000 "$(spend_of 53)"
+out=$(run_spend | strip_ansi)
+assert_not_contains "25h-old spend reading hides the field" "$out" "53%"
+
+# Another account's cached block is not this account's spend. The account guard
+# zeroes the fetch time, so the freshness check hides the field; the spend line's
+# own account check is a second guard this test does not separate (removing it
+# alone leaves the test green).
+reset_state
+sp_json_write 60 "$(spend_of 53)" acct-2
+out=$(run_spend | strip_ansi)
+assert_not_contains "other account's spend hides the field" "$out" "53%"
+
+# A disabled cap is no limit.
+reset_state
+sp_json_write 60 '{"percent":53,"enabled":false}'
+out=$(run_spend | strip_ansi)
+assert_not_contains "disabled spend cap hides the field" "$out" "53%"
+
+# A non-numeric percent drops the field rather than rendering 0%.
+for bad in null '"53"' '{}'; do
+	reset_state
+	sp_json_write 60 "$(spend_of "$bad")"
+	out=$(run_spend | strip_ansi)
+	assert_not_contains "percent ${bad} renders no monthly field" "$out" "0%"
+done
+
+# With no cached spend at all, the limits section stays absent.
+reset_state
+sp_json_write 60 'null'
+out=$(run_spend | strip_ansi)
+assert_contains "no spend: section absent, cost follows context" "$out" "░ | "
+assert_not_contains "no spend: no stray percentage" "$out" "%"
+
+# Default bounds: the calendar month in UTC. Spend caps reset on the 1st (TechOps:
+# "It's because it's looking at your entire November usage. Counter resets
+# tomorrow", sent 2026-11-30). The expected label is derived here with python's
+# calendar arithmetic, independent of the script's own day count.
+reset_state
+sp_json_write 60 "$(spend_of 53)"
+expected=$("$PYTHON3" -c '
+import datetime as d
+n = d.datetime.now(d.timezone.utc)
+e = d.datetime(n.year + (n.month == 12), n.month % 12 + 1, 1, tzinfo=d.timezone.utc)
+s = int((e - n).total_seconds())
+print(f"{s // 86400}d{s % 86400 // 3600}h" if s >= 86400 else f"{s // 3600}h{s % 3600 // 60}m")')
+out=$(no_limits_json | STATUSLINE_JSON_PATH="$SP_FIXTURE" bash "$STATUSLINE" | strip_ansi)
+assert_contains "default reset is the next UTC month start" "$out" "| ${expected} 53%"
+
+# The month window for every month of 2024-2028 and 2100 (two leap years, a
+# century non-leap year, every December rollover), against python's calendar. The functions are lifted out of the script
+# and run with `date` stubbed to the month under test, because the script reads
+# stdin and cannot be sourced.
+month_fns=$(sed -n '/^days_from_civil() {/,/^}/p; /^month_bounds() {/,/^}/p' "$STATUSLINE")
+# The stub reads TY and TM: month_bounds declares its own locals named y and m.
+got=$(for TY in 2024 2025 2026 2027 2028 2100; do for TM in 01 02 03 04 05 06 07 08 09 10 11 12; do
+	( eval "$month_fns"; date() { printf '%s %s' "$TY" "$TM"; }; unset STATUSLINE_MONTH_BOUNDS
+	  printf '%s-%s %s\n' "$TY" "$TM" "$(month_bounds)" )
+done; done)
+want=$("$PYTHON3" -c '
+import datetime as d
+for y in (*range(2024, 2029), 2100):
+    for m in range(1, 13):
+        s = d.datetime(y, m, 1, tzinfo=d.timezone.utc)
+        e = d.datetime(y + (m == 12), m % 12 + 1, 1, tzinfo=d.timezone.utc)
+        print(f"{y}-{m:02d} {int(s.timestamp())} {int(e.timestamp())}")')
+if [ -n "$got" ] && [ "$got" = "$want" ]; then
+	PASS=$((PASS + 1))
+else
+	FAIL=$((FAIL + 1))
+	echo "FAIL: month window matches the calendar"
+	# diff exits 1 on a mismatch, which set -e and pipefail would turn into an abort.
+	diff <(printf '%s\n' "$want") <(printf '%s\n' "$got") | head -6 || true
+fi
+
+# With a 7d window also present, the monthly field follows it with a dot.
+reset_state
+sp_json_write 60 "$(spend_of 53)"
+out=$(pace_json 12 604000 | STATUSLINE_JSON_PATH="$SP_FIXTURE" \
+	STATUSLINE_MONTH_BOUNDS="$(half_month_bounds)" bash "$STATUSLINE" | strip_ansi)
+assert_contains "monthly field follows the 7d limit" "$out" "12% · 15d0h 53%"
+
+echo ""
+echo "=== Monthly spend: local estimate between cache refreshes ==="
+
+# Between refreshes, the field adds what local sessions spent since the cached
+# fetch: each session keeps one ledger file under ~/.claude-statusline/spend/
+# ("<fetch epoch> <baseline cost> <latest cost> <updated epoch> <cached used $>").
+# The estimate is (cached used + sum of latest - baseline) / limit, marked "~".
+LEDGER="$HOME/.claude-statusline/spend"
+FETCH_LOG="$HOME/.claude-statusline/usage-cache-fetches.jsonl"
+
+# $1 age seconds, $2 used dollars, $3 limit dollars. Amounts in minor units, as cached.
+sp_amt_write() {
+	sp_json_write "$1" "$(printf '{"percent":%s,"enabled":true,"used":{"amount_minor":%s,"exponent":2},"limit":{"amount_minor":%s,"exponent":2}}' \
+		$(( $2 * 100 / $3 )) $(( $2 * 100 )) $(( $3 * 100 )))"
+}
+fetched_of_fixture() { jq '.cachedUsageUtilization.fetchedAtMs / 1000 | floor' "$SP_FIXTURE"; }
+
+# $1 session cost. Uses the half-month bounds and the live-shaped null payload.
+run_est() {
+	printf '{"session_id":"%s","model":{"display_name":"Opus 5.5"},"workspace":{"current_dir":"/x","project_dir":"/x"},"cost":{"total_cost_usd":%s,"total_api_duration_ms":60000},"context_window":{"current_usage":{"input_tokens":10000},"context_window_size":1000000},"rate_limits":null}' "$SESSION" "$1" \
+		| STATUSLINE_JSON_PATH="$SP_FIXTURE" STATUSLINE_MONTH_BOUNDS="$(half_month_bounds)" bash "$STATUSLINE" | strip_ansi
+}
+
+# A new session counts from $0: $10 spent on a $50-of-$100 reading is ~60%.
+reset_state; rm -rf "$LEDGER" "$FETCH_LOG"
+sp_amt_write 60 50 100
+out=$(run_est 10)
+assert_contains "own spend since the fetch is added and marked" "$out" "15d0h ~60%"
+
+# A session older than the fetch with no ledger file (one running when the ledger
+# first shipped) already has its spend so far inside the cached reading, so it
+# counts from its current cost. 7200s old against a fetch 60s ago adds nothing.
+reset_state; rm -rf "$LEDGER"
+sp_amt_write 60 50 100
+out=$(printf '{"session_id":"%s","model":{"display_name":"Opus 5.5"},"workspace":{"current_dir":"/x","project_dir":"/x"},"cost":{"total_cost_usd":10,"total_duration_ms":7200000,"total_api_duration_ms":60000},"context_window":{"current_usage":{"input_tokens":10000},"context_window_size":1000000},"rate_limits":null}' "$SESSION" \
+	| STATUSLINE_JSON_PATH="$SP_FIXTURE" STATUSLINE_MONTH_BOUNDS="$(half_month_bounds)" bash "$STATUSLINE" | strip_ansi)
+assert_contains "a session older than the fetch counts from its current cost" "$out" "15d0h 50%"
+
+# Another session's spend against the same fetch adds in too: $10 + $5 = ~65%.
+reset_state; rm -rf "$LEDGER"
+sp_amt_write 60 50 100
+mkdir -p "$LEDGER"
+printf '%s 2 7 %s 50\n' "$(fetched_of_fixture)" "$(date +%s)" > "$LEDGER/other-session"
+out=$(run_est 10)
+assert_contains "other sessions' spend since the fetch adds in" "$out" "~65%"
+
+# A session file measured from an older fetch is already inside the new reading.
+reset_state; rm -rf "$LEDGER"
+sp_amt_write 60 50 100
+mkdir -p "$LEDGER"
+printf '%s 2 7 %s 40\n' "$(( $(fetched_of_fixture) - 3600 ))" "$(date +%s)" > "$LEDGER/other-session"
+out=$(run_est 10)
+assert_contains "a file from an older fetch is ignored" "$out" "~60%"
+
+# This session's own file from an older fetch rebaselines: its spend so far is in
+# the new reading, so nothing is added and the "~" drops.
+reset_state; rm -rf "$LEDGER" "$FETCH_LOG"
+sp_amt_write 60 50 100
+mkdir -p "$LEDGER"
+printf '%s 0 4 %s 40\n' "$(( $(fetched_of_fixture) - 3600 ))" "$(date +%s)" > "$LEDGER/$SESSION"
+out=$(run_est 10)
+assert_contains "a new fetch rebaselines this session" "$out" "15d0h 50%"
+assert_not_contains "nothing added means no estimate marker" "$out" "~"
+
+# That rebaseline logs the refresh once, with the estimate just before it:
+# $40 cached at the old fetch plus this session's $4 since = 44% of $100.
+lines=$(wc -l < "$FETCH_LOG" 2>/dev/null || echo 0)
+assert_contains "the refresh is logged" "$lines" "1"
+logged=$(jq -c '{used: .used_usd, before: .estimate_before_pct}' "$FETCH_LOG" 2>/dev/null || true)
+assert_contains "the log carries the real and the estimated figure" "$logged" '{"used":50,"before":44}'
+run_est 11 > /dev/null
+lines=$(wc -l < "$FETCH_LOG" 2>/dev/null || echo 0)
+assert_contains "a second render of the same fetch logs nothing" "$lines" "1"
+
+# Another session that already moved to the new fetch logged it, so this one does not.
+reset_state; rm -rf "$LEDGER" "$FETCH_LOG"
+sp_amt_write 60 50 100
+mkdir -p "$LEDGER"
+printf '%s 0 4 %s 40\n' "$(( $(fetched_of_fixture) - 3600 ))" "$(date +%s)" > "$LEDGER/$SESSION"
+printf '%s 3 3 %s 50\n' "$(fetched_of_fixture)" "$(date +%s)" > "$LEDGER/first-to-see-it"
+run_est 10 > /dev/null
+assert_not_contains "a refresh another session saw first is not logged again" "$(ls "$HOME/.claude-statusline")" "usage-cache-fetches"
+
+# A session cost that falls below its baseline (a reset) counts from $0 again.
+reset_state; rm -rf "$LEDGER"
+sp_amt_write 60 50 100
+mkdir -p "$LEDGER"
+printf '%s 20 20 %s 50\n' "$(fetched_of_fixture)" "$(date +%s)" > "$LEDGER/$SESSION"
+out=$(run_est 3)
+assert_contains "a cost reset counts from zero" "$out" "~53%"
+
+# A $0 limit would divide by zero: the cached percentage renders instead.
+reset_state; rm -rf "$LEDGER"
+sp_json_write 60 '{"percent":53,"enabled":true,"used":{"amount_minor":5000,"exponent":2},"limit":{"amount_minor":0,"exponent":2}}'
+out=$(run_est 10)
+assert_contains "a zero limit falls back to the cached percent" "$out" "15d0h 53%"
+
+# Concurrent renders: a session's in-flight temporary file must never reach another
+# session's sum. When it did, macOS awk aborted on the renamed-away file and the
+# render showed the bare cached figure (27 of 80 renders in the reproduction).
+# 8 sessions x 5 rounds; correct steady state is 50 + (1 + ... + 8) = ~86%.
+reset_state; rm -rf "$LEDGER"
+sp_amt_write 60 50 100
+race_dir="$SP_DIR/race"; mkdir -p "$race_dir"
+race_render() {
+	printf '{"session_id":"race-%s","model":{"display_name":"Opus 5.5"},"workspace":{"current_dir":"/x","project_dir":"/x"},"cost":{"total_cost_usd":%s,"total_duration_ms":1000,"total_api_duration_ms":1},"context_window":{"current_usage":{"input_tokens":1},"context_window_size":1000000},"rate_limits":null}' "$1" "$1" \
+		| STATUSLINE_JSON_PATH="$SP_FIXTURE" STATUSLINE_MONTH_BOUNDS="$(half_month_bounds)" bash "$STATUSLINE" | strip_ansi
+}
+for s in 1 2 3 4 5 6 7 8; do race_render "$s" > /dev/null; done
+for round in 1 2 3 4 5; do
+	for s in 1 2 3 4 5 6 7 8; do race_render "$s" > "$race_dir/$round-$s" & done
+	wait
+done
+# Count per file: a render prints no trailing newline, so concatenated output is one line.
+race_bad=0
+for f in "$race_dir"/*; do grep -qF '~86%' "$f" || race_bad=$((race_bad + 1)); done
+assert_contains "concurrent renders all keep the estimate (renders off it)" "bad=$race_bad" "bad=0"
+for s in 1 2 3 4 5 6 7 8; do rm -f "/tmp/claude-statusline-race-$s" "/tmp/claude-usage-race-$s.json"; done
+
+# A reading fetched before the current month began describes last month's spend:
+# hide it rather than show it against the new month. Fetch 2h ago, month 1h old.
+reset_state; rm -rf "$LEDGER"
+sp_amt_write 7200 95 100
+now_r=$(date +%s)
+out=$(no_limits_json | STATUSLINE_JSON_PATH="$SP_FIXTURE" \
+	STATUSLINE_MONTH_BOUNDS="$((now_r - 3600)) $((now_r + 2674800))" bash "$STATUSLINE" | strip_ansi)
+# The estimate adds this session's spend (~96%), so the check keys on the reset label.
+assert_not_contains "last month's reading is hidden after the rollover" "$out" "30d23h"
+
+# Without cached amounts, the percentage renders as cached, with no estimate.
+reset_state; rm -rf "$LEDGER"
+sp_json_write 60 "$(spend_of 53)"
+out=$(run_est 10)
+assert_contains "no cached amounts: cached percent, no marker" "$out" "15d0h 53%"
+
+rm -rf "$SP_DIR"
 
 echo ""
 echo "=== Usage-history append creates its own directory ==="
