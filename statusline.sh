@@ -613,12 +613,14 @@ fmt_month_limit() {
 	case "$cj_spend" in ''|*[!0-9]*) return ;; esac
 	cached_usage_is_fresh "$STATUSLINE_SPEND_MAX_AGE" || return
 	local bounds start end pct=$cj_spend marker="" est
+	bounds=$(month_bounds); start=${bounds% *}; end=${bounds#* }
+	# A reading fetched before this month began is last month's spend.
+	[ "$cj_fetched" -lt "$start" ] && return
 	if [ -n "$cj_spend_used" ] && [ -n "$cj_spend_limit" ]; then
 		spend_ledger_update
 		est=$(spend_estimate "$cj_fetched" "$cj_spend_used")
 		pct=${est% *}; [ "${est#* }" = "1" ] && marker="~"
 	fi
-	bounds=$(month_bounds); start=${bounds% *}; end=${bounds#* }
 	printf '%s%s' "$(fmt_limit "$pct" "$end" "$marker")" "$(fmt_pace "$pct" "$end" $((end - start)))"
 }
 
@@ -657,8 +659,11 @@ spend_ledger_update() {
 	elif [ $(( now - ${session_ms:-0} / 1000 )) -lt "$cj_fetched" ]; then
 		baseline=$cost
 	fi
-	{ printf '%s %s %s %s %s\n' "$cj_fetched" "$baseline" "$cost" "$now" "$cj_spend_used" > "$own.tmp.$$" \
-		&& mv -f "$own.tmp.$$" "$own"; } 2>/dev/null
+	# The temporary is dot-prefixed so the ledger glob never lists it: a sum that
+	# listed it and then lost it to the rename made awk abort and drop the estimate.
+	local tmp="$SPEND_LEDGER_DIR/.tmp.$session_id.$$"
+	{ printf '%s %s %s %s %s\n' "$cj_fetched" "$baseline" "$cost" "$now" "$cj_spend_used" > "$tmp" \
+		&& mv -f "$tmp" "$own"; } 2>/dev/null
 }
 
 # $1 = the fetch this session was measured from, $2 = the used dollars then.

@@ -1312,6 +1312,38 @@ sp_json_write 60 '{"percent":53,"enabled":true,"used":{"amount_minor":5000,"expo
 out=$(run_est 10)
 assert_contains "a zero limit falls back to the cached percent" "$out" "15d0h 53%"
 
+# Concurrent renders: a session's in-flight temporary file must never reach another
+# session's sum. When it did, macOS awk aborted on the renamed-away file and the
+# render showed the bare cached figure (27 of 80 renders in the reproduction).
+# 8 sessions x 5 rounds; correct steady state is 50 + (1 + ... + 8) = ~86%.
+reset_state; rm -rf "$LEDGER"
+sp_amt_write 60 50 100
+race_dir="$SP_DIR/race"; mkdir -p "$race_dir"
+race_render() {
+	printf '{"session_id":"race-%s","model":{"display_name":"Opus 5.5"},"workspace":{"current_dir":"/x","project_dir":"/x"},"cost":{"total_cost_usd":%s,"total_duration_ms":1000,"total_api_duration_ms":1},"context_window":{"current_usage":{"input_tokens":1},"context_window_size":1000000},"rate_limits":null}' "$1" "$1" \
+		| STATUSLINE_JSON_PATH="$SP_FIXTURE" STATUSLINE_MONTH_BOUNDS="$(half_month_bounds)" bash "$STATUSLINE" | strip_ansi
+}
+for s in 1 2 3 4 5 6 7 8; do race_render "$s" > /dev/null; done
+for round in 1 2 3 4 5; do
+	for s in 1 2 3 4 5 6 7 8; do race_render "$s" > "$race_dir/$round-$s" & done
+	wait
+done
+# Count per file: a render prints no trailing newline, so concatenated output is one line.
+race_bad=0
+for f in "$race_dir"/*; do grep -qF '~86%' "$f" || race_bad=$((race_bad + 1)); done
+assert_contains "concurrent renders all keep the estimate (renders off it)" "bad=$race_bad" "bad=0"
+for s in 1 2 3 4 5 6 7 8; do rm -f "/tmp/claude-statusline-race-$s" "/tmp/claude-usage-race-$s.json"; done
+
+# A reading fetched before the current month began describes last month's spend:
+# hide it rather than show it against the new month. Fetch 2h ago, month 1h old.
+reset_state; rm -rf "$LEDGER"
+sp_amt_write 7200 95 100
+now_r=$(date +%s)
+out=$(no_limits_json | STATUSLINE_JSON_PATH="$SP_FIXTURE" \
+	STATUSLINE_MONTH_BOUNDS="$((now_r - 3600)) $((now_r + 2674800))" bash "$STATUSLINE" | strip_ansi)
+# The estimate adds this session's spend (~96%), so the check keys on the reset label.
+assert_not_contains "last month's reading is hidden after the rollover" "$out" "30d23h"
+
 # Without cached amounts, the percentage renders as cached, with no estimate.
 reset_state; rm -rf "$LEDGER"
 sp_json_write 60 "$(spend_of 53)"

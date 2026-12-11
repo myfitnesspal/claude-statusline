@@ -352,7 +352,8 @@ The cached block carries no reset time. Spend caps reset on the 1st of the month
 (TechOps, 2026-11-30: "It's because it's looking at your entire November usage.
 Counter resets tomorrow"), so `month_bounds` derives the window as the current
 calendar month in UTC. The UTC boundary is an assumption, worth at most a few hours
-of a month. `days_from_civil` does the date arithmetic in pure shell, so it runs the
+of a month. A reading fetched before the current month began is last month's
+spend, so the field hides until the next refresh. `days_from_civil` does the date arithmetic in pure shell, so it runs the
 same under BSD and GNU `date`. `STATUSLINE_MONTH_BOUNDS` overrides the window.
 
 The pace meter is the 7d meter with the month as its window: `fmt_pace` takes the
@@ -370,7 +371,10 @@ spend to the cached `spend.used` amount and marks the result `~`.
 Reading `usage-history.jsonl` on every render is too slow (71 MB on 2026-12-10), so
 each session keeps one ledger file, `~/.claude-statusline/spend/<session id>`:
 `<fetch epoch> <baseline cost> <latest cost> <updated epoch> <cached used $>`. A session
-writes only its own file, through a pid-suffixed temporary and a rename. The estimate
+writes only its own file, through a dot-prefixed, pid-suffixed temporary and a
+rename. The dot keeps the temporary out of the ledger glob: a sum that listed it
+and then lost it to the rename made macOS awk abort, and the render dropped the
+estimate. The estimate
 is `(cached used + sum of latest - baseline over files measured from the current
 fetch) / limit`.
 
